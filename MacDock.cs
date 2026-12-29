@@ -53,7 +53,7 @@ class Dock : Window
     readonly Border bar = new Border(), hit = new Border(), label = new Border();
     TextBlock wifiIcon, batteryIcon, batteryText, clockTime, clockDate;
     Item wifi, battery;
-    readonly Window corner = Corner();
+    readonly Window corner;
     double statusAt = -10;
     readonly TextBlock labelText = new TextBlock();
     readonly List<Item> items = new List<Item>();
@@ -71,9 +71,12 @@ class Dock : Window
     DateTime peekUntil;
     IntPtr me;
     readonly Dictionary<IntPtr, double> minimisedAt = new Dictionary<IntPtr, double>(), usedAt = new Dictionary<IntPtr, double>();
-    Item hover, pickerFor;
+    Item hover, pickerFor, dragOn;
+    double dragSince;
+    bool dragging; // the pop-up was opened by a dragged file
     Window picker;
     IntPtr pickerReturn;
+    double quietUntil; // windows flying away or back pass through the front, that is not using them
     static readonly string RemovedFile = System.IO.Path.Combine(Set.Dir, "removed.txt");
     readonly HashSet<string> removed = new HashSet<string>(File.Exists(RemovedFile) ? File.ReadAllLines(RemovedFile) : new string[0]);
 
@@ -93,6 +96,7 @@ class Dock : Window
 
     Dock()
     {
+        corner = Corner(ToggleDesktop);
         Title = "MacDock";
         WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize;
         AllowsTransparency = true; Background = null;
@@ -117,6 +121,8 @@ class Dock : Window
         MouseLeave += delegate { Wake(); };
         MouseLeftButtonUp += delegate { if (hover != null) Press(hover); };
         MouseRightButtonUp += delegate { OpenMenu(hover); };
+        AllowDrop = true;
+        DragEnter += Dragged; DragOver += Dragged; Drop += Dragged;
 
         SourceInitialized += delegate
         {
@@ -178,7 +184,7 @@ class Dock : Window
     }
 
     // ---- show desktop: a living drop of liquid glass in the bottom right corner, bending the live screen behind it ----
-    static Window Corner()
+    static Window Corner(Action click)
     {
         const double size = LiquidGlass.Full, reach = 150; // reach: how far the drop follows the cursor before it lets go
         LiquidGlass glass = null; // made at the first visit
@@ -266,10 +272,36 @@ class Dock : Window
             if (!pressed || !awake) { pressed = false; return; }
             pressed = false;
             clicked = clock.Elapsed.TotalSeconds; rested = cursor();
-            var t = new Thread(Native.ToggleDesktop) { IsBackground = true }; // on its own thread, so the animation never stutters
-            t.SetApartmentState(ApartmentState.STA); t.Start();
+            click();
         };
         return w;
+    }
+
+    // Windows brings the windows back with any of them in front, so the last one used is put in front afterwards.
+    void ToggleDesktop()
+    {
+        NoteUsed();
+        IntPtr last = usedAt.OrderByDescending(u => u.Value).Select(u => u.Key).FirstOrDefault(Native.IsWindow);
+        bool back = last != IntPtr.Zero && Native.IsIconic(last); // the desktop is showing now
+        quietUntil = time.Elapsed.TotalSeconds + 1;
+        var t = new Thread(delegate()
+        {
+            Native.ToggleDesktop();
+            if (back) Dispatcher.BeginInvoke(new Action(delegate { BringBack(last); }));
+        }) { IsBackground = true }; // on its own thread, so the animation never stutters
+        t.SetApartmentState(ApartmentState.STA); t.Start();
+    }
+    static void BringBack(IntPtr h)
+    {
+        int tries = 0;
+        var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        t.Tick += delegate
+        {
+            if (++tries > 24 || !Native.IsWindow(h) || Native.MouseHeld()) { t.Stop(); return; } // a new click: the user is already elsewhere
+            // Windows restores it itself; doing that too soon as well would shrink a maximised window
+            if (Native.GetForegroundWindow() != Native.GetLastActivePopup(h) && (tries > 12 || !Native.IsIconic(h))) Native.Focus(h, 9);
+        };
+        t.Start();
     }
 
     // ---- look ----
@@ -480,6 +512,7 @@ class Dock : Window
 
         // also rests while the mouse holds still on the dock; the next mouse move wakes it
         bool still = !inside ? zoom == 0 : zoom == 1 && (menuOpen || (IsMouseOver && Math.Abs(mouse - c.X) < 0.1));
+        if (hover == null) dragOn = null;
         if (still && !moving) { running = false; CompositionTarget.Rendering -= Frame; }
     }
 
@@ -603,9 +636,31 @@ class Dock : Window
         else Focus(it.Wins[0]);
     }
 
+    // ---- dragging a file: holding it over an icon brings that app forward, so the file can be dropped there ----
+    const double Hold = 0.5;
+    static void NoDrop(DragEventArgs e) { e.Effects = DragDropEffects.None; e.Handled = true; } // the dock itself takes no files
+    void Dragged(object sender, DragEventArgs e)
+    {
+        NoDrop(e); Wake();
+        double now = time.Elapsed.TotalSeconds;
+        if (hover != dragOn) { dragOn = hover; dragSince = now; }
+        if (dragOn == null || now - dragSince < Hold) return;
+        dragSince = double.MaxValue; // once per visit
+        if (dragOn.Wins.Count == 1) { ClosePicker(); Focus(dragOn.Wins[0]); }
+        else if (dragOn.Wins.Count > 1)
+        {
+            dragging = true;
+            ShowPicker(dragOn);
+            var end = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) }; // let go anywhere else: the pop-up goes too
+            end.Tick += delegate { if (Native.MouseHeld()) return; end.Stop(); dragging = false; ClosePicker(); };
+            end.Start();
+        }
+    }
+
     static double When(Dictionary<IntPtr, double> at, IntPtr w) { double v; return at.TryGetValue(w, out v) ? v : -1; }
     void NoteUsed()
     {
+        if (time.Elapsed.TotalSeconds < quietUntil) return;
         IntPtr f = Native.GetForegroundWindow();
         if (known.ContainsKey(f)) usedAt[f] = time.Elapsed.TotalSeconds;
     }
@@ -665,7 +720,17 @@ class Dock : Window
             b.MouseLeave += delegate { x.Opacity = 0; };
             b.IsKeyboardFocusWithinChanged += delegate { x.Opacity = b.IsKeyboardFocusWithin || b.IsMouseOver ? 1 : 0; };
             AutomationProperties.SetName(b, title.Text);
-            b.Click += delegate { ClosePicker(); if (Native.CanMaximize(h)) { Native.ShowWindowAsync(h, 3); Focus(h, 3); } else Focus(h); };
+            Action choose = delegate { ClosePicker(); if (Native.CanMaximize(h)) { Native.ShowWindowAsync(h, 3); Focus(h, 3); } else Focus(h); };
+            b.Click += delegate { choose(); };
+            double since = -1;
+            b.AllowDrop = true;
+            b.DragOver += delegate(object s, DragEventArgs e)
+            {
+                NoDrop(e);
+                if (since < 0) { since = time.Elapsed.TotalSeconds; ((Border)b.Template.FindName("b", b)).Background = new SolidColorBrush(Color.FromRgb(10, 108, 255)); }
+                else if (time.Elapsed.TotalSeconds - since >= Hold) { since = double.MaxValue; choose(); }
+            };
+            b.DragLeave += delegate { if (!Native.MouseOver(b)) { since = -1; ((Border)b.Template.FindName("b", b)).ClearValue(Border.BackgroundProperty); } };
             row.Children.Add(b); previews[h] = preview;
         }
         NoteUsed();
@@ -687,7 +752,7 @@ class Dock : Window
         double y = Top + Tall - IconBottom - Size * Zoom - 10 - p.ActualHeight;
         p.BeginAnimation(TopProperty, new DoubleAnimation(refill ? y : y + 14, y, TimeSpan.FromMilliseconds(160))
             { EasingFunction = new CubicEase() });
-        Focus(me2); // so that clicking anywhere else closes it
+        if (!dragging) Focus(me2); // so that clicking anywhere else closes it
         if (old != null) old.Close();
     }
 
@@ -1282,6 +1347,15 @@ static class Native
     {
         if (IsIconic(h)) ShowWindowAsync(h, restore);
         SetForegroundWindow(h);
+    }
+
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    public static bool MouseHeld() { return GetAsyncKeyState(GetSystemMetrics(23) != 0 ? 2 : 1) < 0; } // 23: left and right are swapped
+    public static bool MouseOver(FrameworkElement e)
+    {
+        POINT c; GetCursorPos(out c);
+        Point p = e.PointFromScreen(new Point(c.X, c.Y));
+        return p.X >= 0 && p.Y >= 0 && p.X < e.ActualWidth && p.Y < e.ActualHeight;
     }
 
     // Shows the desktop; again brings the windows back. Asks Explorer directly, because a simulated Win+D sometimes gets lost.
